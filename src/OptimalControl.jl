@@ -18,7 +18,8 @@
 #   3. steady_state_magnetization   – solve for and propagate the periodic state
 #   4. assemble_fisher_matrix       – F from steady-state signal derivatives
 #   5. crb_and_derivatives          – CRB = wᵀ diag(F⁻¹) and ∂CRB/∂m sources
-#   6. adjoint_backpropagate        – co-state P driven by ∂CRB/∂m sources
+#      d_optimal_and_derivatives    – D = det((F⁻¹)_{s,s}) via Schur complement and ∂D/∂m sources
+#   6. adjoint_backpropagate        – co-state P driven by ∂CRB/∂m (or ∂D/∂m) sources
 #   7. control_gradients            – ∂CRB/∂ω₁ and ∂CRB/∂TRF via ⟨P, dE·m⟩
 # ============================================================================
 
@@ -92,6 +93,85 @@ function crb_gradient(ω1, TRF, TR, ω0, B1, m0s, R1f, R2f, Rex, R1s, T2s, R2slT
     end
 
     return CRB, grad_ω1, grad_TRF
+end
+
+"""
+    D, grad_ω1, grad_TRF = d_optimal_gradient(ω1, TRF, TR, ω0, B1, m0s, R1f, R2f, Rex, R1s, T2s, R2slT, grad_list; parameters_of_interest=trues(length(grad_list)), grad_moment=...)
+
+Calculate the Dₛ-optimal design criterion `D = det((F⁻¹)_{s,s})` — the
+determinant of the principal submatrix of the inverse Fisher information
+matrix `F⁻¹` restricted to the "parameters of interest" `s` — and its
+gradients wrt. the RF controls `ω1` and `TRF`, using the adjoint state
+method.
+
+Parameters not marked as of interest (nuisance parameters, e.g. `grad_ω0()`
+near `ω0 = 0`, or `grad_M0()`) are *marginalized out* via the Schur
+complement rather than simply dropped from the matrix. This is the
+statistically correct generalization of the per-parameter weighting used in
+[`crb_gradient`](@ref) (A-optimality) to the determinant/D-optimal criterion
+and is known as Dₛ-optimality: `(F⁻¹)_{s,s} = S⁻¹`, where
+`S = F_{s,s} - F_{s,n} F_{n,n}⁻¹ F_{n,s}` is the Schur complement of the
+nuisance block `n`. `S` is computed via Cholesky factorizations instead of
+explicit matrix inversion, which is numerically more stable, in particular
+when a nuisance parameter has a (near-)vanishing signal derivative (e.g.
+`ω0` close to `0`), which would otherwise make the full Fisher matrix `F`
+poorly conditioned.
+
+No additional per-parameter unit/scale normalization (as used for the `w` in
+[`crb_gradient`](@ref)) is applied here: for a fixed `parameters_of_interest` mask, rescaling
+the kept parameters by constants only rescales `D` by a constant positive
+factor (a diagonal congruence of `S`), which does not change the location
+of the optimum nor the gradients' directions, only the reported scale of
+`D`.
+
+# Arguments
+Same as [`crb_gradient`](@ref), except that `weights` is replaced by the keyword argument `parameters_of_interest` below.
+
+# Optional Keyword Arguments:
+- `parameters_of_interest::Vector{Bool}`: Boolean mask, same length and order as `grad_list`. `true` marks a parameter of interest that is included in the determinant; `false` marks a nuisance parameter that is marginalized out via the Schur complement. At least one entry must be `true`. Defaults to `trues(length(grad_list))`, i.e. no nuisance parameters and `D = det(F⁻¹)`.
+- `grad_moment`: Same as [`crb_gradient`](@ref).
+
+# Examples
+```jldoctest
+julia> D, grad_ω1, grad_TRF = d_optimal_gradient(range(pi/2, π, 100), range(100e-6, 400e-6, 100), 3.5e-3, 0, 1, 0.15, 0.5, 15, 30, 4, 10e-6, precompute_R2sl(), [grad_M0(), grad_m0s(), grad_R2f()]; parameters_of_interest=[false, true, true]);
+
+```
+See also: [`crb_gradient`](@ref), [Optimal Control](@ref)
+"""
+function d_optimal_gradient(ω1, TRF, TR, ω0, B1, m0s, R1f, R2f, Rex, R1s, T2s, R2slT, grad_list; parameters_of_interest=trues(length(grad_list)), grad_moment=[i[1] == 1 ? :spoiler_dual : :balanced for i ∈ CartesianIndices(ω1)])
+    nSeq = size(ω1, 2)
+    @assert length(parameters_of_interest) == length(grad_list) "parameters_of_interest must have the same length as grad_list"
+
+    propagators   = Vector{Matrix{SMatrix{11,11,Float64}}}(undef, nSeq)
+    dprop_dω1     = similar(propagators)
+    dprop_dTRF    = similar(propagators)
+    cycle_ops     = Vector{Vector{SMatrix{11,11,Float64}}}(undef, nSeq)
+    magnetization = Vector{Matrix{SVector{11,Float64}}}(undef, nSeq)
+
+    grad_ω1  = similar(ω1)
+    grad_TRF = similar(ω1)
+
+    # Forward pass: build propagators and compute steady-state magnetization
+    Threads.@threads for iSeq ∈ eachindex(propagators)
+        propagators[iSeq], dprop_dω1[iSeq], dprop_dTRF[iSeq] = @views build_propagators(
+            ω1[:, iSeq], TRF[:, iSeq], TR, ω0, B1, m0s, R1f, R2f, Rex, R1s, T2s, R2slT, grad_list;
+            grad_moment=grad_moment[:, iSeq])
+        cycle_ops[iSeq]     = steady_state_operator(propagators[iSeq])
+        magnetization[iSeq] = steady_state_magnetization(cycle_ops[iSeq], propagators[iSeq])
+    end
+
+    # D-optimal criterion and its derivative wrt. magnetization components
+    D, d_source = d_optimal_and_derivatives(magnetization, parameters_of_interest)
+
+    # Backward pass: adjoint backpropagation → control gradients
+    for iSeq ∈ eachindex(propagators)
+        source_iSeq = (t, g) -> d_source(iSeq, t, g)
+        costate = adjoint_backpropagate(source_iSeq, cycle_ops[iSeq], propagators[iSeq])
+        grad_ω1[:, iSeq], grad_TRF[:, iSeq] = control_gradients(
+            costate, magnetization[iSeq], propagators[iSeq], dprop_dω1[iSeq], dprop_dTRF[iSeq])
+    end
+
+    return D, grad_ω1, grad_TRF
 end
 
 
@@ -356,6 +436,120 @@ function crb_and_derivatives(magnetization, weights)
     end
 
     return CRB, CRBSourceTerms(dCRB_dxf, dCRB_dyf)
+end
+
+"""
+    S, L, chol_S = schur_complement(fisher, idx_s, idx_n)
+
+Compute the Schur complement `S = F_{s,s} - F_{s,n} F_{n,n}⁻¹ F_{n,s}` of the
+nuisance block `n = idx_n` in the Fisher matrix `fisher`, restricted to the
+parameters of interest `s = idx_s`. `L = F_{n,n}⁻¹ F_{n,s}` is returned
+alongside for reuse in [`trace_Sinv_dS`](@ref), and `chol_S` is the Cholesky
+factorization of `S`, used for stable `logdet` and `S⁻¹ · (⋅)` evaluations.
+
+If `idx_n` is empty (no nuisance parameters), `S = F_{s,s}` directly.
+
+Both `F_{n,n}⁻¹ F_{n,s}` and the final `S⁻¹` are evaluated via Cholesky
+factorization/back-substitution rather than explicit matrix inversion,
+which avoids the numerical instabilities that `inv` can introduce when a
+nuisance parameter (e.g. `grad_ω0()` near `ω0 = 0`) has a near-vanishing
+signal derivative and hence makes the full Fisher matrix poorly conditioned.
+"""
+function schur_complement(fisher, idx_s, idx_n)
+    F_ss = fisher[idx_s, idx_s]
+    if isempty(idx_n)
+        L = zeros(0, length(idx_s))
+        S = Symmetric(F_ss)
+    else
+        F_sn = fisher[idx_s, idx_n]
+        chol_nn = cholesky(Symmetric(fisher[idx_n, idx_n]))
+        L = chol_nn \ fisher[idx_n, idx_s]
+        S = Symmetric(F_ss - F_sn * L)
+    end
+    return S, L, cholesky(S)
+end
+
+"""
+    t = trace_Sinv_dS(dFdm, idx_s, idx_n, L, chol_S)
+
+Compute `tr(S⁻¹ · dS) = d(log det S)`, where `dS` is the differential of the
+Schur complement `S` induced by the Fisher-matrix differential `dFdm`:
+
+    dS = dF_ss - dF_sn·L - (dF_sn·L)ᵀ + Lᵀ·dF_nn·L
+
+with `L = F_{n,n}⁻¹ F_{n,s}` (from [`schur_complement`](@ref)). `S⁻¹ · dS`
+is evaluated via the Cholesky factorization `chol_S` (back-substitution)
+rather than an explicit `inv(S)`, for the same numerical-stability reasons
+as in [`schur_complement`](@ref).
+"""
+function trace_Sinv_dS(dFdm, idx_s, idx_n, L, chol_S)
+    dF_ss = dFdm[idx_s, idx_s]
+    if isempty(idx_n)
+        dS = dF_ss
+    else
+        dF_snL = dFdm[idx_s, idx_n] * L
+        dS = dF_ss - dF_snL - transpose(dF_snL) + transpose(L) * dFdm[idx_n, idx_n] * L
+    end
+    return tr(chol_S \ dS)
+end
+
+"""
+    D, d_source = d_optimal_and_derivatives(magnetization, parameters_of_interest)
+
+Compute the Dₛ-optimal design criterion `D = det((F⁻¹)_{s,s})`, where
+`s = findall(parameters_of_interest)`, and the source terms `∂D/∂m` needed to drive the
+adjoint backpropagation.
+
+`(F⁻¹)_{s,s}` equals `S⁻¹`, where `S` is the Schur complement of the
+nuisance block `n = findall(.!parameters_of_interest)`, computed by [`schur_complement`](@ref).
+Working in log-space, `log D = -log det S`, so `D = exp(-logdet(chol_S))`;
+this avoids directly forming the (potentially tiny or huge) determinant.
+
+The derivative of `D` wrt. a Fisher-matrix perturbation `dF` follows from
+Jacobi's formula for the log-determinant, `d(log det S) = tr(S⁻¹ dS)`
+(evaluated by [`trace_Sinv_dS`](@ref)), combined with `D = exp(-log det S)`:
+
+    dD = -D · d(log det S) = -D · tr(S⁻¹ dS)
+
+Returns `d_source` as a [`CRBSourceTerms`](@ref) callable struct, where
+`d_source(iSeq, t, g)` returns an 11-component `SVector` with non-zero
+entries only at positions 6 (∂D/∂(∂xf/∂θ)) and 7 (∂D/∂(∂yf/∂θ)).
+"""
+function d_optimal_and_derivatives(magnetization, parameters_of_interest)
+    N_grad = size(magnetization[1], 2)
+    idx_s = findall(parameters_of_interest)
+    idx_n = findall(.!parameters_of_interest)
+
+    fisher = assemble_fisher_matrix(magnetization)
+    _, L, chol_S = schur_complement(fisher, idx_s, idx_n)
+    D = exp(-logdet(chol_S))
+
+    # Compute ∂D/∂(∂xf/∂θ) and ∂D/∂(∂yf/∂θ) for each (t, g, seq)
+    dCRB_dxf = [Array{Float64}(undef, size(Yi, 1), size(Yi, 2)) for Yi ∈ magnetization]
+    dCRB_dyf = [Array{Float64}(undef, size(Yi, 1), size(Yi, 2)) for Yi ∈ magnetization]
+    dFdm = similar(fisher)
+
+    for iSeq ∈ eachindex(magnetization), g1 ∈ 1:N_grad, t ∈ axes(magnetization[iSeq], 1)
+        # ∂D/∂(∂xf/∂θ_g1) at time t: uses ∂F/∂(∂xf/∂θ_g1)
+        dFdm .= 0
+        for g2 ∈ 1:N_grad
+            dFdm[g1, g2] = magnetization[iSeq][t, g2][6]
+            dFdm[g2, g1] = magnetization[iSeq][t, g2][6]
+        end
+        dFdm[g1, g1] = 2 * magnetization[iSeq][t, g1][6]
+        dCRB_dxf[iSeq][t, g1] = -D * trace_Sinv_dS(dFdm, idx_s, idx_n, L, chol_S)
+
+        # ∂D/∂(∂yf/∂θ_g1) at time t: uses ∂F/∂(∂yf/∂θ_g1)
+        dFdm .= 0
+        for g2 ∈ 1:N_grad
+            dFdm[g1, g2] = magnetization[iSeq][t, g2][7]
+            dFdm[g2, g1] = magnetization[iSeq][t, g2][7]
+        end
+        dFdm[g1, g1] = 2 * magnetization[iSeq][t, g1][7]
+        dCRB_dyf[iSeq][t, g1] = -D * trace_Sinv_dS(dFdm, idx_s, idx_n, L, chol_S)
+    end
+
+    return D, CRBSourceTerms(dCRB_dxf, dCRB_dyf)
 end
 
 
