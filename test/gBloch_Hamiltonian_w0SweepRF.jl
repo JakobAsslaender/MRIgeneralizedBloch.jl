@@ -151,7 +151,7 @@ end
 
 m0 = [0, 0, 1-m0s, 0, 0, m0s, 1]
 p = (f_ω1, B1, f_ω0, m0s, R1f, R2f, Rex, R1s, T2s)
-u_Bloch = solve(ODEProblem(apply_hamiltonian_bloch!, m0, (0.0, TRF), p))
+u_Bloch = solve(ODEProblem(apply_hamiltonian_bloch!, m0, (0.0, TRF), p), Tsit5())
 
 # Solve gen. Bloch for isolated semi-solid spin pool
 m0 = [0, 0, 1-m0s, m0s, 1]
