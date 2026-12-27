@@ -620,14 +620,12 @@ julia> α = π;
 
 julia> TRF = 100e-6;
 
-julia> NSideLobes = 1;
-
-julia> ω1(t) = sinc(2(NSideLobes+1) * t/TRF - (NSideLobes+1)) * α / (sinint((NSideLobes+1)π) * TRF/π / (NSideLobes+1));
+julia> ω1 = α/TRF; # this can also be a time-dependent function of the form ω1(t)
 
 julia> Δω = 200;
 
 julia> graham_saturation_rate_spectral(ω₀ -> lineshape_superlorentzian(ω₀, T2s), ω1, TRF, Δω)
-56135.388046022905
+28517.75109234973
 ```
 """
 function graham_saturation_rate_spectral(lineshape::Function, ω1::Real, TRF::Real, Δω::Real)
