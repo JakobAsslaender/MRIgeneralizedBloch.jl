@@ -23,9 +23,6 @@ SpecialFunctions = "276daf66-3868-5448-9aa4-cd146d93841b"
 Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
 WebIO = "0f1e0344-ec1d-5b48-a673-e5cf874b6c29"
 
-[sources]
-MRIgeneralizedBloch = {path = "/Users/asslaj01/NYU Langone Health Dropbox/Jakob Asslaender/Julia/MRIgeneralizedBloch"}
-
 [compat]
 BenchmarkTools = "1.8"
 BufferedStreams = "1.2"
