@@ -1,4 +1,4 @@
-version = "0.11.2"
+version = "0.11.3-DEV"
 name = "MRIgeneralizedBloch"
 authors = ["Jakob Asslaender <jakob.asslaender@nyumc.org> and contributors"]
 uuid = "9689932d-8765-44d0-985b-2d9644d92569"
