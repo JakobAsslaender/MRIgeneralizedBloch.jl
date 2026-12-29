@@ -511,6 +511,13 @@ Jacobi's formula for the log-determinant, `d(log det S) = tr(S⁻¹ dS)`
 
     dD = -D · d(log det S) = -D · tr(S⁻¹ dS)
 
+Note that `d_source`, like [`crb_and_derivatives`](@ref)'s `crb_source`, stores
+the *negated* derivative `-dD = +D · tr(S⁻¹ dS)`. This matches the sign
+convention of [`crb_and_derivatives`](@ref) (whose source terms are also the
+negative of `∂CRB/∂m`, since `∂F⁻¹/∂x = -F⁻¹ (∂F/∂x) F⁻¹` introduces an
+implicit minus sign there too), which is required for consistency with
+[`adjoint_backpropagate`](@ref) and [`control_gradients`](@ref).
+
 Returns `d_source` as a [`CRBSourceTerms`](@ref) callable struct, where
 `d_source(iSeq, t, g)` returns an 11-component `SVector` with non-zero
 entries only at positions 6 (∂D/∂(∂xf/∂θ)) and 7 (∂D/∂(∂yf/∂θ)).
@@ -537,7 +544,7 @@ function d_optimal_and_derivatives(magnetization, parameters_of_interest)
             dFdm[g2, g1] = magnetization[iSeq][t, g2][6]
         end
         dFdm[g1, g1] = 2 * magnetization[iSeq][t, g1][6]
-        dCRB_dxf[iSeq][t, g1] = -D * trace_Sinv_dS(dFdm, idx_s, idx_n, L, chol_S)
+        dCRB_dxf[iSeq][t, g1] = D * trace_Sinv_dS(dFdm, idx_s, idx_n, L, chol_S)
 
         # ∂D/∂(∂yf/∂θ_g1) at time t: uses ∂F/∂(∂yf/∂θ_g1)
         dFdm .= 0
@@ -546,7 +553,7 @@ function d_optimal_and_derivatives(magnetization, parameters_of_interest)
             dFdm[g2, g1] = magnetization[iSeq][t, g2][7]
         end
         dFdm[g1, g1] = 2 * magnetization[iSeq][t, g1][7]
-        dCRB_dyf[iSeq][t, g1] = -D * trace_Sinv_dS(dFdm, idx_s, idx_n, L, chol_S)
+        dCRB_dyf[iSeq][t, g1] = D * trace_Sinv_dS(dFdm, idx_s, idx_n, L, chol_S)
     end
 
     return D, CRBSourceTerms(dCRB_dxf, dCRB_dyf)
